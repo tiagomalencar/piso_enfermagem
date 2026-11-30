@@ -1,0 +1,24 @@
+# Blueprint do Render: cria o serviço web + banco Postgres para as simulações salvas.
+# No painel do Render: New > Blueprint > selecione este repositório.
+services:
+  - type: web
+    name: simpiso
+    runtime: python
+    plan: starter            # "free" também funciona, mas hiberna após inatividade
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: simpiso-db
+          property: connectionString
+      - key: APP_SENHA          # opcional: senha única de acesso; defina no painel
+        sync: false
+
+databases:
+  - name: simpiso-db
+    plan: basic-256mb        # o plano "free" do Postgres expira em 30 dias
+    databaseName: simpiso
