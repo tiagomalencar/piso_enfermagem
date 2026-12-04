@@ -37,11 +37,36 @@ def test_desligar_fator(tmp_path):
     assert not at.exception
 
 
+def _simular(at):
+    [b for b in at.button if "Simular" in b.label][0].click().run()
+    assert not at.exception
+
+
 def test_contar_pela_base_de_repasses(tmp_path):
     at = _app(tmp_path)
-    at.radio(key="bc_1").set_value("repasse").run()
-    assert not at.exception
+    at.radio(key="bc_1").set_value("repasse")
+    _simular(at)
     assert any("quantidade da base de repasses" in i.value for i in at.info)
+
+
+def _igualar_fatores(at):
+    for k in ("ivs", "ied", "porte", "amazonia", "cobertura_ans", "capital"):
+        at.toggle(key=f"at_{k}_B_1").set_value(at.toggle(key=f"at_{k}_A_1").value)
+
+
+def test_sem_simular_nada_muda(tmp_path):
+    at = _app(tmp_path)
+    antes = _metric(at, "B vs A: ganham / perdem")
+    _igualar_fatores(at)
+    at.run()
+    assert _metric(at, "B vs A: ganham / perdem") == antes != "0 / 0"
+
+
+def test_simular_aplica_alteracoes(tmp_path):
+    at = _app(tmp_path)
+    _igualar_fatores(at)
+    _simular(at)
+    assert _metric(at, "B vs A: ganham / perdem") == "0 / 0"
 
 
 def test_salvar_e_carregar_simulacao(tmp_path):

@@ -27,7 +27,7 @@ Para recriar as bases fictícias: `python scripts/gerar_dados_ficticios.py`.
 
 | Aba | O que faz |
 |---|---|
-| 1. Pesos e parâmetros | Recurso (padrão = total do mês), elegibilidade, escopo, pesos de vínculo/categoria, fatores de bonificação liga/desliga por cenário e resultado ao vivo |
+| 1. Pesos e parâmetros | Botão **▶ Simular** (nada é recalculado antes dele); recurso (padrão = total do mês), elegibilidade, escopo, pesos de vínculo/categoria, fatores de bonificação liga/desliga por cenário e resultado ao vivo |
 | 2. Atual × A × B | Mesma quantidade de recurso: quem ganha e quem perde, realocado, mediana, estatísticas por região/UF/IVS/IED/porte/Amazônia/ANS/capital, gráficos e exportação |
 | 3. Por município | Tabela com filtros e diferenças de A e B em relação ao atual |
 | 4. Comparar A × B | Agregados, destino por tipo de vínculo, maiores ganhos e perdas de B em relação a A |

@@ -97,13 +97,32 @@ def repositorio() -> Repositorio:
     return Repositorio()
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
-def simular_cache(_base: dados.Base, assinatura: str, globais_json: str, cenario_json: str) -> metodologia.Resultado:
-    return metodologia.simular(_base, json.loads(globais_json), json.loads(cenario_json))
-
-
 def _j(x: dict) -> str:
     return json.dumps(x, sort_keys=True, default=float)
+
+
+@st.cache_resource(show_spinner="Simulando…", max_entries=16)
+def calcular(_base: dados.Base, assinatura: str, gj: str, aj: str, bj: str) -> dict:
+    """Roda A e B e prepara a comparação. Só é refeito quando os parâmetros simulados mudam."""
+    res_a = metodologia.simular(_base, json.loads(gj), json.loads(aj))
+    res_b = metodologia.simular(_base, json.loads(gj), json.loads(bj))
+    comp = metodologia.comparar(res_a, res_b)
+    ind_atual = None
+    if "valor_atual" in comp:
+        ma = res_a.municipios.assign(valor=res_a.municipios["atual_escalado"])
+        ind_atual = metodologia.indicadores(metodologia.Resultado(ma, res_a.por_grupo.assign(valor_atribuido=0)))
+    return {"res_a": res_a, "res_b": res_b, "comp": comp, "ind_a": metodologia.indicadores(res_a),
+            "ind_b": metodologia.indicadores(res_b), "ind_atual": ind_atual}
+
+
+@st.cache_resource(max_entries=64)
+def estatisticas_cache(_comp: pd.DataFrame, chave: str, dim: str) -> pd.DataFrame:
+    return metodologia.estatisticas_vs_atual(_comp, dim)
+
+
+@st.cache_data(show_spinner="Preparando o Excel…", max_entries=16)
+def excel_cache(_planilhas: dict, _params: dict, chave: str) -> bytes:
+    return ui.exportar_excel(_planilhas, _params)
 
 
 ROTULOS_ARQ = {
@@ -173,6 +192,7 @@ ss.setdefault("versao", 0)
 
 def _novo_estado():
     ss.versao += 1
+    ss.ultima_simulacao = datetime.now().strftime("%d/%m %H:%M:%S")
 
 
 def copiar(origem: str, destino: str):
@@ -268,7 +288,7 @@ def editor_pesos(caminho: tuple, itens: dict[str, str], chave: str, extra: pd.Da
         "B (%)": st.column_config.NumberColumn(width=58, format="%.0f%%"),
     }
     desabilitar = [c for c in df.columns if c not in ("Peso A", "Peso B")]
-    st.data_editor(df, key=k, hide_index=True, use_container_width=True, column_config=cc, disabled=desabilitar)
+    st.data_editor(df, key=k, hide_index=True, width="stretch", column_config=cc, disabled=desabilitar)
     return codigos, a, b
 
 
@@ -285,148 +305,159 @@ DIMS = ["brasil", "regiao", "uf"] + [f"fx_{k}" for k in FATORES_DISP]
 with abas[0]:
     st.markdown("## Pesos e parâmetros")
     st.markdown(
-        '<span class="sp-muted">Defina dois cenários (A e B) e veja o efeito na hora. O valor de cada município é '
-        "proporcional a <b>profissionais de enfermagem × peso da categoria × peso do vínculo × fatores de bonificação "
+        '<span class="sp-muted">Ajuste os dois cenários (A e B) e clique em <b>▶ Simular</b> para recalcular. '
+        "O valor de cada município é proporcional a <b>profissionais de enfermagem × peso da categoria × peso do vínculo × fatores de bonificação "
         "(IVS, IED, porte, Amazônia…)</b>.</span>",
         unsafe_allow_html=True,
     )
 
-    # ---- Parâmetros gerais -------------------------------------------------
-    with st.container(border=True):
-        st.markdown("**Parâmetros gerais** — valem para A e B")
-        g = ss.globais
-        c1, c2, c3 = st.columns([1, 1.2, 1.6])
-        with c1:
-            g["orcamento"] = st.number_input(
-                "Recurso a distribuir (R$)", min_value=0.0, value=float(g["orcamento"]), step=1_000_000.0,
-                format="%.2f", key=f"orc_{V}",
-                help="Padrão: total repassado no mês na base de repasses — assim A e B distribuem o MESMO recurso "
-                     "que o atual e as diferenças mostram só o efeito da regra.",
-            )
-            if total_mes > 0:
-                igual = abs(g["orcamento"] - total_mes) < 0.01
-                st.caption(f"= {ui.brl(g['orcamento'])} · " + ("✅ igual ao total repassado no mês" if igual else
-                           f"⚠️ diferente do total do mês ({ui.brl(total_mes)})"))
-                if not igual:
-                    st.button("Usar o total do mês", on_click=usar_total_mes, key="btn_total")
-        with c2:
-            g["base_contagem"] = st.radio(
-                "O que contar", BASES_DISP, format_func=config.BASES_CONTAGEM.get,
-                index=BASES_DISP.index(g["base_contagem"]) if g["base_contagem"] in BASES_DISP else 0, key=f"bc_{V}",
-            )
-        detalhado = base.tem_detalhe and g["base_contagem"] != "repasse"
-        with c3:
-            st.markdown("**Quem é elegível**", help="Regra padrão: estabelecimento público OU profissional que atende "
-                        "SUS OU estabelecimento com convênio SUS.")
-            g["naturezas_sempre"] = st.multiselect(
-                "Sempre elegíveis (natureza jurídica)", list(config.NATUREZAS), default=g["naturezas_sempre"],
-                format_func=config.NATUREZAS.get, key=f"nat_{V}", disabled=not detalhado, placeholder="Nenhuma")
-            st.caption("Demais naturezas entram quando:")
-            q1, q2 = st.columns(2)
-            g["outras_se_atende_sus"] = q1.checkbox("profissional atende SUS = SIM", value=g["outras_se_atende_sus"],
-                                                    key=f"elas_{V}", disabled=not detalhado)
-            g["outras_se_convenio_sus"] = q2.checkbox("convênio SUS = SIM", value=g["outras_se_convenio_sus"],
-                                                      key=f"elcs_{V}", disabled=not detalhado)
-            if detalhado:
-                elig = metodologia.filtrar_elegiveis(base.profissionais, g)["vinculos"].sum()
-                st.caption(f"Elegíveis: {ui.num(elig)} de {ui.num(base.profissionais['vinculos'].sum())} vínculos "
-                           f"({ui.pct(elig / base.profissionais['vinculos'].sum() * 100)})")
-        opcoes_esc = list(config.ESCOPOS) if base.tem_valor_atual else ["nacional"]
-        e1, e2 = st.columns([2.6, 1.4])
-        with e1:
-            esc = st.segmented_control(
-                "Escopo da redistribuição — onde o recurso pode circular", opcoes_esc, format_func=config.ESCOPOS.get,
-                default=g["escopo"] if g["escopo"] in opcoes_esc else "nacional", key=f"esc_{V}",
-            )
-            g["escopo"] = esc or "nacional"
-        with e2:
-            st.write("")
-            st.caption({
-                "nacional": "ℹ️ O recurso pode migrar entre UFs e regiões.",
-                "regiao": "ℹ️ Cada região mantém o total que recebe hoje; a redistribuição é interna.",
-                "uf": "ℹ️ Cada UF mantém o total que recebe hoje; a redistribuição é entre seus municípios.",
-            }[g["escopo"]])
+    # ---- Ações fora do formulário (agem na hora) ------------------------------
+    ac1, ac2, ac3, ac4, ac5 = st.columns([0.8, 0.8, 0.8, 1.4, 3])
+    ac1.button("A → B", on_click=copiar, args=("A", "B"), help="Copia os pesos de A para B e simula", width="stretch")
+    ac2.button("B → A", on_click=copiar, args=("B", "A"), help="Copia os pesos de B para A e simula", width="stretch")
+    ac3.button("↺ Padrão", on_click=restaurar, help="Restaura todos os parâmetros padrão e simula", width="stretch")
+    if total_mes > 0 and abs(ss.globais["orcamento"] - total_mes) >= 0.01:
+        ac4.button("Usar o total do mês", on_click=usar_total_mes, key="btn_total", width="stretch")
+    status_sim = ac5.empty()
 
     faixa_resultado = st.container(border=True)
 
-    # ---- Pesos --------------------------------------------------------------
-    col_esq, col_dir = st.columns([1.55, 1])
-    with col_esq:
+    with st.form("form_parametros", border=False, enter_to_submit=False):
+        f1, f2 = st.columns([1, 4])
+        if f1.form_submit_button("▶ Simular", type="primary", width="stretch"):
+            ss.ultima_simulacao = datetime.now().strftime("%d/%m %H:%M:%S")
+        f2.caption("As alterações de pesos e parâmetros abaixo só são calculadas quando você clica em **Simular**.")
+
+        # ---- Parâmetros gerais -------------------------------------------------
         with st.container(border=True):
-            n1, n2, n3 = st.columns([1, 1, 1.35])
-            ss.A["nome"] = n1.text_input("Nome do cenário A", ss.A["nome"], key=f"nomeA_{V}")
-            ss.B["nome"] = n2.text_input("Nome do cenário B", ss.B["nome"], key=f"nomeB_{V}")
-            with n3:
+            st.markdown("**Parâmetros gerais** — valem para A e B")
+            g = ss.globais
+            c1, c2, c3 = st.columns([1, 1.2, 1.6])
+            with c1:
+                g["orcamento"] = st.number_input(
+                    "Recurso a distribuir (R$)", min_value=0.0, value=float(g["orcamento"]), step=1_000_000.0,
+                    format="%.2f", key=f"orc_{V}",
+                    help="Padrão: total repassado no mês na base de repasses — assim A e B distribuem o MESMO recurso "
+                         "que o atual e as diferenças mostram só o efeito da regra.",
+                )
+                if total_mes > 0:
+                    igual = abs(g["orcamento"] - total_mes) < 0.01
+                    st.caption(f"= {ui.brl(g['orcamento'])} · " + ("✅ igual ao total repassado no mês" if igual else
+                               f"⚠️ diferente do total do mês ({ui.brl(total_mes)})"))
+            with c2:
+                g["base_contagem"] = st.radio(
+                    "O que contar", BASES_DISP, format_func=config.BASES_CONTAGEM.get,
+                    index=BASES_DISP.index(g["base_contagem"]) if g["base_contagem"] in BASES_DISP else 0, key=f"bc_{V}",
+                )
+            detalhado = base.tem_detalhe and g["base_contagem"] != "repasse"
+            with c3:
+                st.markdown("**Quem é elegível**", help="Regra padrão: estabelecimento público OU profissional que atende "
+                            "SUS OU estabelecimento com convênio SUS.")
+                g["naturezas_sempre"] = st.multiselect(
+                    "Sempre elegíveis (natureza jurídica)", list(config.NATUREZAS), default=g["naturezas_sempre"],
+                    format_func=config.NATUREZAS.get, key=f"nat_{V}", disabled=not detalhado, placeholder="Nenhuma")
+                st.caption("Demais naturezas entram quando:")
+                q1, q2 = st.columns(2)
+                g["outras_se_atende_sus"] = q1.checkbox("profissional atende SUS = SIM", value=g["outras_se_atende_sus"],
+                                                        key=f"elas_{V}", disabled=not detalhado)
+                g["outras_se_convenio_sus"] = q2.checkbox("convênio SUS = SIM", value=g["outras_se_convenio_sus"],
+                                                          key=f"elcs_{V}", disabled=not detalhado)
+                if detalhado:
+                    elig = metodologia.filtrar_elegiveis(base.profissionais, g)["vinculos"].sum()
+                    st.caption(f"Elegíveis: {ui.num(elig)} de {ui.num(base.profissionais['vinculos'].sum())} vínculos "
+                               f"({ui.pct(elig / base.profissionais['vinculos'].sum() * 100)})")
+            opcoes_esc = list(config.ESCOPOS) if base.tem_valor_atual else ["nacional"]
+            e1, e2 = st.columns([2.6, 1.4])
+            with e1:
+                esc = st.segmented_control(
+                    "Escopo da redistribuição — onde o recurso pode circular", opcoes_esc, format_func=config.ESCOPOS.get,
+                    default=g["escopo"] if g["escopo"] in opcoes_esc else "nacional", key=f"esc_{V}",
+                )
+                g["escopo"] = esc or "nacional"
+            with e2:
                 st.write("")
-                b1, b2, b3 = st.columns(3)
-                b1.button("A → B", on_click=copiar, args=("A", "B"), help="Copia os pesos de A para B", use_container_width=True)
-                b2.button("B → A", on_click=copiar, args=("B", "A"), help="Copia os pesos de B para A", use_container_width=True)
-                b3.button("↺", on_click=restaurar, help="Restaura todos os parâmetros padrão", use_container_width=True)
+                st.caption({
+                    "nacional": "ℹ️ O recurso pode migrar entre UFs e regiões.",
+                    "regiao": "ℹ️ Cada região mantém o total que recebe hoje; a redistribuição é interna.",
+                    "uf": "ℹ️ Cada UF mantém o total que recebe hoje; a redistribuição é entre seus municípios.",
+                }[g["escopo"]])
 
-            ed_v = None
-            if detalhado:
-                st.markdown("#### Tipo de vínculo")
-                st.caption("Quanto menor o risco de descontinuidade do vínculo, maior o peso. Peso 0 exclui o vínculo.")
-                itens_v = {k: v for k, v in config.GRUPOS_VINCULO.items() if k != "nao_detalhado"}
-                cont_v = _contagem_por("grupo_vinculo")
-                ed_v = editor_pesos(("pesos_vinculo",), itens_v, "ed_vinc",
-                                    pd.DataFrame({"Qtd.": [cont_v.get(k, 0) for k in itens_v]}))
+        # ---- Pesos --------------------------------------------------------------
+        col_esq, col_dir = st.columns([1.55, 1])
+        with col_esq:
+            with st.container(border=True):
+                n1, n2 = st.columns(2)
+                ss.A["nome"] = n1.text_input("Nome do cenário A", ss.A["nome"], key=f"nomeA_{V}")
+                ss.B["nome"] = n2.text_input("Nome do cenário B", ss.B["nome"], key=f"nomeB_{V}")
 
-                st.markdown("#### Categoria profissional")
-                st.caption("Padrão proporcional ao piso legal: técnico 70% e auxiliar/parteira 50% do enfermeiro.")
-                cont_c = _contagem_por("categoria")
-                editor_pesos(("pesos_categoria",), config.CATEGORIAS, "ed_cat",
-                             pd.DataFrame({"Qtd.": [cont_c.get(k, 0) for k in config.CATEGORIAS]}))
-            else:
-                st.info("Contando pela **quantidade da base de repasses**: ela não detalha vínculo nem categoria, então "
-                        "esses pesos não se aplicam. Para usá-los, carregue a base de profissionais do ElastiCNES.")
+                ed_v = None
+                if detalhado:
+                    st.markdown("#### Tipo de vínculo")
+                    st.caption("Quanto menor o risco de descontinuidade do vínculo, maior o peso. Peso 0 exclui o vínculo.")
+                    itens_v = {k: v for k, v in config.GRUPOS_VINCULO.items() if k != "nao_detalhado"}
+                    cont_v = _contagem_por("grupo_vinculo")
+                    ed_v = editor_pesos(("pesos_vinculo",), itens_v, "ed_vinc",
+                                        pd.DataFrame({"Qtd.": [cont_v.get(k, 0) for k in itens_v]}))
 
-            st.markdown("#### Fatores de bonificação")
-            st.caption("Cada fator ativo multiplica o valor do município. 1,00 = neutro; 1,20 = +20%. "
-                       "O fator total é o produto dos fatores ativos.")
-            for k in FATORES_DISP:
-                f = config.FATORES[k]
-                with st.container(border=True):
-                    h1, h2, h3 = st.columns([2.4, 0.6, 0.6])
-                    h1.markdown(f"**{f['rotulo']}**<br><span class='sp-muted'>{f['descricao']}</span>", unsafe_allow_html=True)
-                    for col, cen in ((h2, "A"), (h3, "B")):
-                        ss[cen]["fatores"][k]["ativo"] = col.toggle(
-                            f"Em {cen}", value=ss[cen]["fatores"][k]["ativo"], key=f"at_{k}_{cen}_{V}")
-                    if ss.A["fatores"][k]["ativo"] or ss.B["fatores"][k]["ativo"]:
+                    st.markdown("#### Categoria profissional")
+                    st.caption("Padrão proporcional ao piso legal: técnico 70% e auxiliar/parteira 50% do enfermeiro.")
+                    cont_c = _contagem_por("categoria")
+                    editor_pesos(("pesos_categoria",), config.CATEGORIAS, "ed_cat",
+                                 pd.DataFrame({"Qtd.": [cont_c.get(k, 0) for k in config.CATEGORIAS]}))
+                else:
+                    st.info("Contando pela **quantidade da base de repasses**: ela não detalha vínculo nem categoria, então "
+                            "esses pesos não se aplicam. Para usá-los, carregue a base de profissionais do ElastiCNES.")
+
+                st.markdown("#### Fatores de bonificação")
+                st.caption("Cada fator ativo multiplica o valor do município. 1,00 = neutro; 1,20 = +20%. "
+                           "O fator total é o produto dos fatores ativos.")
+                for k in FATORES_DISP:
+                    f = config.FATORES[k]
+                    with st.container(border=True):
+                        h1, h2, h3 = st.columns([2.4, 0.6, 0.6])
+                        h1.markdown(f"**{f['rotulo']}**<br><span class='sp-muted'>{f['descricao']}</span>", unsafe_allow_html=True)
+                        for col, cen in ((h2, "A"), (h3, "B")):
+                            ss[cen]["fatores"][k]["ativo"] = col.toggle(
+                                f"Em {cen}", value=ss[cen]["fatores"][k]["ativo"], key=f"at_{k}_{cen}_{V}")
                         cont = base.municipios[f"fx_{k}"].value_counts()
                         itens = dict(f["categorias"])
                         editor_pesos(("fatores", k, "pesos"), itens, f"ed_f_{k}",
                                      pd.DataFrame({"Municípios": [cont.get(c, 0) for c in itens]}), mostrar_pct=False)
 
-            st.markdown("#### Regras de garantia e transição")
-            r1, r2 = st.columns(2)
-            for col, cen in ((r1, "A"), (r2, "B")):
-                c = ss[cen]
-                with col:
-                    st.markdown(f"<b class='sp-{cen.lower()}'>Cenário {cen}</b>", unsafe_allow_html=True)
-                    if base.tem_valor_atual:
-                        c["transicao"] = st.slider(
-                            "Intensidade da nova regra", 0.0, 1.0, float(c["transicao"]), 0.05, key=f"tr{cen}_{V}",
-                            help="0 = mantém a distribuição atual · 1 = 100% pela nova metodologia")
-                        lim = st.checkbox("Limitar perda em relação ao atual", value=c["perda_maxima_pct"] is not None,
-                                          key=f"limp{cen}_{V}")
-                        c["perda_maxima_pct"] = (st.number_input("Perda máxima (%)", 0.0, 100.0,
-                                                                 float(c["perda_maxima_pct"] or 20.0), 5.0, key=f"pm{cen}_{V}")
-                                                 if lim else None)
-                    c["minimo_municipio"] = st.number_input(
-                        "Valor mínimo por município (R$)", 0.0, value=float(c["minimo_municipio"]), step=1000.0,
-                        key=f"min{cen}_{V}", help="Garantido a todo município com ao menos um profissional elegível")
+                st.markdown("#### Regras de garantia e transição")
+                r1, r2 = st.columns(2)
+                for col, cen in ((r1, "A"), (r2, "B")):
+                    c = ss[cen]
+                    with col:
+                        st.markdown(f"<b class='sp-{cen.lower()}'>Cenário {cen}</b>", unsafe_allow_html=True)
+                        if base.tem_valor_atual:
+                            c["transicao"] = st.slider(
+                                "Intensidade da nova regra", 0.0, 1.0, float(c["transicao"]), 0.05, key=f"tr{cen}_{V}",
+                                help="0 = mantém a distribuição atual · 1 = 100% pela nova metodologia")
+                            lim = st.checkbox("Limitar perda em relação ao atual", value=c["perda_maxima_pct"] is not None,
+                                              key=f"limp{cen}_{V}")
+                            pm = st.number_input("Perda máxima (%) — vale se a opção acima estiver marcada", 0.0, 100.0,
+                                                 float(c["perda_maxima_pct"] or 20.0), 5.0, key=f"pm{cen}_{V}")
+                            c["perda_maxima_pct"] = pm if lim else None
+                        c["minimo_municipio"] = st.number_input(
+                            "Valor mínimo por município (R$)", 0.0, value=float(c["minimo_municipio"]), step=1000.0,
+                            key=f"min{cen}_{V}", help="Garantido a todo município com ao menos um profissional elegível")
 
-    # ---- Cálculo -------------------------------------------------------------
-    gj = _j(ss.globais)
-    res_a = simular_cache(base, base.assinatura, gj, _j(ss.A))
-    res_b = simular_cache(base, base.assinatura, gj, _j(ss.B))
-    comp = metodologia.comparar(res_a, res_b)
-    ind_a, ind_b = metodologia.indicadores(res_a), metodologia.indicadores(res_b)
+                st.write("")
+                if st.form_submit_button("▶ Simular", type="primary", key="simular_baixo"):
+                    ss.ultima_simulacao = datetime.now().strftime("%d/%m %H:%M:%S")
+
+    # ---- Cálculo (só muda quando os parâmetros simulados mudam) --------------
+    gj, aj, bj = _j(ss.globais), _j(ss.A), _j(ss.B)
+    CHAVE = hashlib.sha1(f"{base.assinatura}|{gj}|{aj}|{bj}".encode()).hexdigest()[:16]
+    calc = calcular(base, base.assinatura, gj, aj, bj)
+    res_a, res_b, comp = calc["res_a"], calc["res_b"], calc["comp"]
+    ind_a, ind_b, ind_atual = calc["ind_a"], calc["ind_b"], calc["ind_atual"]
     tem_atual = "valor_atual" in comp
+    status_sim.caption(f"🕒 Última simulação: {ss.get('ultima_simulacao', 'parâmetros iniciais')}")
 
     with faixa_resultado:
-        st.markdown(f"**Resultado ao vivo** &nbsp; <span class='sp-a'>■ {ss.A['nome'] or 'A'}</span> &nbsp; "
+        st.markdown(f"**Resultado da simulação** &nbsp; <span class='sp-a'>■ {ss.A['nome'] or 'A'}</span> &nbsp; "
                     f"<span class='sp-b'>■ {ss.B['nome'] or 'B'}</span>", unsafe_allow_html=True)
         for aviso in set(res_a.avisos + res_b.avisos):
             st.warning(aviso, icon="⚠️")
@@ -450,10 +481,6 @@ with abas[0]:
             ("% nos 10% maiores municípios", "pct_top10", ui.pct),
             ("Gini do R$ per capita³", "gini_per_capita", lambda v: ui.num(v, 3)),
         ]
-        ind_atual = None
-        if tem_atual:
-            ma = res_a.municipios.assign(valor=res_a.municipios["atual_escalado"])
-            ind_atual = metodologia.indicadores(metodologia.Resultado(ma, res_a.por_grupo.assign(valor_atribuido=0)))
         for col, (rot, chave, fmt) in zip(st.columns(len(linhas)), linhas):
             atual_txt = (f"<div class='sp-muted'>Atual: {fmt(ind_atual[chave])}</div>"
                          if ind_atual and chave != "pct_vinculo_estavel" else "")
@@ -468,7 +495,7 @@ with abas[0]:
             with st.container(border=True):
                 st.markdown("**Peso relativo dos tipos de vínculo** <span class='sp-a'>■ A</span> <span class='sp-b'>■ B</span>", unsafe_allow_html=True)
                 st.plotly_chart(ui.grafico_pesos([config.GRUPOS_VINCULO[c] for c in ed_v[0]], ed_v[1], ed_v[2]),
-                                use_container_width=True, config={"displayModeBar": False}, key="graf_1")
+                                width="stretch", config={"displayModeBar": False}, key="graf_1")
         with st.container(border=True):
             st.markdown("**Fatores ativos**")
             tab_f = pd.DataFrame({
@@ -476,7 +503,7 @@ with abas[0]:
                 "A": ["✅" if ss.A["fatores"][k]["ativo"] else "—" for k in FATORES_DISP],
                 "B": ["✅" if ss.B["fatores"][k]["ativo"] else "—" for k in FATORES_DISP],
             })
-            st.dataframe(tab_f, hide_index=True, use_container_width=True)
+            st.dataframe(tab_f, hide_index=True, width="stretch")
             fa, fb = res_a.municipios["fator_total"], res_b.municipios["fator_total"]
             st.caption(f"Fator total por município — A: {ui.num(fa.min(), 2)} a {ui.num(fa.max(), 2)} · "
                        f"B: {ui.num(fb.min(), 2)} a {ui.num(fb.max(), 2)}")
@@ -485,7 +512,7 @@ with abas[0]:
             fr = pd.DataFrame({"regiao": res_a.municipios["regiao"], "a": fa, "b": fb}).groupby("regiao")[["a", "b"]].mean()
             fr = fr.reindex([r for r in ui.ORDEM_REGIAO if r in fr.index])
             st.plotly_chart(ui.grafico_multiplicadores(list(fr.index), list(fr["a"]), list(fr["b"])),
-                            use_container_width=True, config={"displayModeBar": False}, key="graf_2")
+                            width="stretch", config={"displayModeBar": False}, key="graf_2")
 
 rot_a = ss.A["nome"] or "A"
 rot_b = ss.B["nome"] or "B"
@@ -535,7 +562,7 @@ with abas[1]:
             pct = comp[f"dif_{s_}_atual_pct"].replace([np.inf, -np.inf], np.nan).dropna()
             novos = ((comp["valor_atual"] <= 0) & (comp[f"valor_{s_}"] > 0)).sum()
             sem = ((comp["valor_atual"] > 0) & (comp[f"valor_{s_}"] <= 0)).sum()
-            est_reg = metodologia.estatisticas_vs_atual(comp, "regiao")
+            est_reg = estatisticas_cache(comp, CHAVE, "regiao")
             mais = est_reg.loc[est_reg[f"dif_{s_}_pct"].idxmax()]
             menos = est_reg.loc[est_reg[f"dif_{s_}_pct"].idxmin()]
             with col:
@@ -558,25 +585,25 @@ with abas[1]:
         with st.container(border=True):
             dim = st.segmented_control("Estatísticas por", DIMS[1:], default="regiao", format_func=ui.DIMENSOES.get,
                                        key="dim_atual") or "regiao"
-            est = metodologia.estatisticas_vs_atual(comp, dim)
+            est = estatisticas_cache(comp, CHAVE, dim)
             est = est.set_index(dim).loc[ui.ordem_dim(dim, list(est[dim]))].reset_index()
             if dim == "uf":
                 est = est.sort_values("dif_b_pct", ascending=False)
             t_est, cc_est = _fmt_tabela_est(est, dim)
-            st.dataframe(t_est, hide_index=True, use_container_width=True, column_config=cc_est,
+            st.dataframe(t_est, hide_index=True, width="stretch", column_config=cc_est,
                          height=min(38 * (len(t_est) + 1) + 4, 600))
             g1, g2 = st.columns(2)
             with g1:
                 st.markdown("**Variação do total recebido pelo grupo**")
-                st.plotly_chart(ui.grafico_dif_grupos(est, dim), use_container_width=True, config={"displayModeBar": False}, key="graf_3")
+                st.plotly_chart(ui.grafico_dif_grupos(est, dim), width="stretch", config={"displayModeBar": False}, key="graf_3")
             with g2:
                 st.markdown("**Variação por município dentro do grupo** (caixa = 50% centrais)")
-                st.plotly_chart(ui.grafico_box_variacao(comp, dim), use_container_width=True, config={"displayModeBar": False}, key="graf_4")
+                st.plotly_chart(ui.grafico_box_variacao(comp, dim), width="stretch", config={"displayModeBar": False}, key="graf_4")
             g3, g4 = st.columns(2)
             for col, s_ in ((g3, "a"), (g4, "b")):
                 with col:
                     st.markdown(f"**Municípios que ganham e perdem — cenário {s_.upper()}**")
-                    st.plotly_chart(ui.grafico_ganha_perde(est, dim, s_), use_container_width=True,
+                    st.plotly_chart(ui.grafico_ganha_perde(est, dim, s_), width="stretch",
                                     config={"displayModeBar": False}, key=f"graf_5_{s_}")
 
         # ---- Municípios
@@ -601,18 +628,18 @@ with abas[1]:
                     st.markdown(f"**{titulo} — cenário {cen_top.upper()} vs atual**")
                     top = base_top.sort_values(col_ord, ascending=asc).head(15)[cols_t].round(
                         {"valor_atual": 0, f"valor_{cen_top}": 0, f"dif_{cen_top}_atual": 0})
-                    st.dataframe(top, hide_index=True, use_container_width=True, column_config=cc_t)
+                    st.dataframe(top, hide_index=True, width="stretch", column_config=cc_t)
             st.markdown(f"**Repasse atual × cenário {cen_top.upper()}** (escala log; pontos acima da linha ganham)")
-            st.plotly_chart(ui.grafico_atual_vs_novo(comp, cen_top), use_container_width=True,
+            st.plotly_chart(ui.grafico_atual_vs_novo(comp, cen_top), width="stretch",
                             config={"displayModeBar": False}, key="graf_6")
 
-        planilhas = {"Municipios": comp}
-        for dd in DIMS:
-            e_ = metodologia.estatisticas_vs_atual(comp, dd)
-            planilhas[f"Est_{ui.DIMENSOES[dd]}"] = _fmt_tabela_est(e_, dd)[0]
-        st.download_button("⬇️ Exportar estatísticas (xlsx)", data=ui.exportar_excel(planilhas, params),
-                           file_name=f"simpiso_atual_x_AB_{datetime.now():%Y%m%d_%H%M}.xlsx", type="primary",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        if st.toggle("Preparar Excel com todas as estatísticas", key="prep_xlsx_est"):
+            planilhas = {"Municipios": comp}
+            for dd in DIMS:
+                planilhas[f"Est_{ui.DIMENSOES[dd]}"] = _fmt_tabela_est(estatisticas_cache(comp, CHAVE, dd), dd)[0]
+            st.download_button("⬇️ Baixar estatísticas (xlsx)", data=excel_cache(planilhas, params, f"est|{CHAVE}"),
+                               file_name=f"simpiso_atual_x_AB_{datetime.now():%Y%m%d_%H%M}.xlsx", type="primary",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 # ===========================================================================
 # ABA 3 — Por município
@@ -671,11 +698,13 @@ with abas[2]:
           "por_prof_b": st.column_config.NumberColumn("R$/prof. B", format="localized"),
           **{f"fx_{k_}": config.FATORES[k_]["rotulo"].split(" —")[0] for k_ in FATORES_DISP}}
     exib["por_prof_a"], exib["por_prof_b"] = exib["por_prof_a"].round(0), exib["por_prof_b"].round(0)
-    st.dataframe(exib[colunas].sort_values("valor_b", ascending=False), hide_index=True, use_container_width=True,
+    st.dataframe(exib[colunas].sort_values("valor_b", ascending=False), hide_index=True, width="stretch",
                  height=560, column_config=cc)
-    st.download_button("⬇️ Exportar municípios filtrados (xlsx)", data=ui.exportar_excel({"Municipios": d}, params),
-                       file_name=f"simpiso_municipios_{datetime.now():%Y%m%d_%H%M}.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    if st.toggle("Preparar Excel dos municípios filtrados", key="prep_xlsx_mun"):
+        chave_f = hashlib.sha1((CHAVE + "|" + "|".join(d["cod_ibge"])).encode()).hexdigest()[:16]
+        st.download_button("⬇️ Baixar municípios (xlsx)", data=excel_cache({"Municipios": d}, params, f"mun|{chave_f}"),
+                           file_name=f"simpiso_municipios_{datetime.now():%Y%m%d_%H%M}.xlsx", type="primary",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 # ===========================================================================
 # ABA 4 — Comparar A × B
@@ -694,23 +723,23 @@ with abas[3]:
                                                      "total": "R$ total"}.get, key="met_comp") or "pct"
             ag = metodologia.agregar(comp, dim4)
             ag = ag.set_index(dim4).loc[ui.ordem_dim(dim4, list(ag[dim4]))].reset_index()
-            st.plotly_chart(ui.grafico_agregado(ag, dim4, metr), use_container_width=True, config={"displayModeBar": False}, key="graf_7")
+            st.plotly_chart(ui.grafico_agregado(ag, dim4, metr), width="stretch", config={"displayModeBar": False}, key="graf_7")
     with c2:
         with st.container(border=True):
             if base.tem_detalhe and ss.globais["base_contagem"] != "repasse":
                 st.markdown("**Para onde vai o recurso, por tipo de vínculo**")
-                st.plotly_chart(ui.grafico_vinculos(res_a.por_grupo, res_b.por_grupo), use_container_width=True,
+                st.plotly_chart(ui.grafico_vinculos(res_a.por_grupo, res_b.por_grupo), width="stretch",
                                 config={"displayModeBar": False}, key="graf_8")
             else:
                 st.markdown("**Distribuição da variação B vs A**")
-                st.plotly_chart(ui.grafico_histograma_delta(comp), use_container_width=True, config={"displayModeBar": False}, key="graf_9")
+                st.plotly_chart(ui.grafico_histograma_delta(comp), width="stretch", config={"displayModeBar": False}, key="graf_9")
     g1, g2 = st.columns(2)
     for col, titulo, asc in ((g1, "🔺 Maiores ganhos de B em relação a A", False), (g2, "🔻 Maiores perdas de B em relação a A", True)):
         with col:
             st.markdown(f"**{titulo}**")
             top = comp.sort_values("dif_b_a", ascending=asc).head(15).round({"valor_a": 0, "valor_b": 0, "dif_b_a": 0})
             st.dataframe(top[["municipio", "uf", "valor_a", "valor_b", "dif_b_a", "dif_b_a_pct"]], hide_index=True,
-                         use_container_width=True, column_config={
+                         width="stretch", column_config={
                              "municipio": "Município", "uf": "UF",
                              "valor_a": st.column_config.NumberColumn("A", format="localized"),
                              "valor_b": st.column_config.NumberColumn("B", format="localized"),
@@ -753,7 +782,7 @@ with abas[4]:
         pg["valor_atribuido"] = pg["valor_atribuido"].round(0)
         st.dataframe(pg.sort_values("ponderado", ascending=False)[
             ["Categoria", "Vínculo", "quantidade", "peso_categoria", "peso_vinculo", "ponderado", "valor_atribuido"]],
-            hide_index=True, use_container_width=True, column_config={
+            hide_index=True, width="stretch", column_config={
                 "Categoria": st.column_config.TextColumn(width=125), "Vínculo": st.column_config.TextColumn(width=165),
                 "quantidade": st.column_config.NumberColumn("Qtd.", format="localized"),
                 "peso_categoria": st.column_config.NumberColumn("Peso cat.", format="%.2f"),
@@ -801,7 +830,7 @@ Valor pela regra: {ui.brl(m['valor_regra'], False)}<br>
             st.markdown(f"<div class='sp-explica'>{texto}</div>", unsafe_allow_html=True)
             st.plotly_chart(ui.grafico_diferenca(list(partes), list(partes.values()),
                                                  "Contribuição para a diferença (log da razão; verde favorece o 1º)"),
-                            use_container_width=True, config={"displayModeBar": False}, key="graf_10")
+                            width="stretch", config={"displayModeBar": False}, key="graf_10")
         else:
             st.info("Um dos municípios não tem profissionais elegíveis com peso > 0 neste cenário.")
 
@@ -841,7 +870,7 @@ with abas[5]:
             "% IVS alto (B)": s_["resumo"].get("B", {}).get("pct_ivs_alto"),
             "Base": s_["base_dados"],
         } for s_ in sims])
-        st.dataframe(tab, hide_index=True, use_container_width=True, column_config={
+        st.dataframe(tab, hide_index=True, width="stretch", column_config={
             "Realocado A (R$)": st.column_config.NumberColumn(format="localized"),
             "Realocado B (R$)": st.column_config.NumberColumn(format="localized"),
             "% IVS alto (A)": st.column_config.NumberColumn(format="%.1f%%"),
@@ -872,11 +901,11 @@ with abas[5]:
                     ss[acao[1]] = config.completar_cenario(p[acao[0]], acao[1])
                 _novo_estado()
 
-            b1.button("📂 Carregar", on_click=_carregar, type="primary", use_container_width=True)
+            b1.button("📂 Carregar", on_click=_carregar, type="primary", width="stretch")
             b2.download_button("⬇️ JSON", json.dumps(sim["parametros"], ensure_ascii=False, indent=2, default=float),
-                               file_name=f"simpiso_{sim['id']}.json", mime="application/json", use_container_width=True)
+                               file_name=f"simpiso_{sim['id']}.json", mime="application/json", width="stretch")
             confirma = b3.checkbox("Confirmar exclusão", key=f"conf_del_{sel}")
-            if b3.button("🗑️ Excluir", disabled=not confirma, use_container_width=True):
+            if b3.button("🗑️ Excluir", disabled=not confirma, width="stretch"):
                 repo.excluir(sel)
                 st.rerun()
 
@@ -923,7 +952,7 @@ with abas[6]:
                                   columns=[k for k in config.CATEGORIAS if k in piv.columns])
                 piv.index = piv.index.map(config.GRUPOS_VINCULO).rename("Vínculo")
                 piv.columns = piv.columns.map(config.CATEGORIAS)
-                st.dataframe(piv, use_container_width=True)
+                st.dataframe(piv, width="stretch")
         with st.container(border=True):
             st.markdown((RAIZ / "docs" / "VARIAVEIS.md").read_text(encoding="utf-8"))
     with c2:
