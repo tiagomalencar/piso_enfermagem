@@ -33,7 +33,7 @@ from . import config
 PASTA_DADOS = Path(__file__).resolve().parent.parent / "dados"
 
 COLUNAS_PROFISSIONAIS = [
-    "cod_ibge", "categoria", "grupo_vinculo", "natureza", "atende_sus", "vinculos", "profissionais", "fte",
+    "cod_ibge", "categoria", "grupo_vinculo", "natureza", "atende_sus", "convenio_sus", "vinculos", "profissionais", "fte",
 ]
 
 # Apelidos aceitos para as colunas (comparados sem acento, minúsculos, com _)
@@ -60,6 +60,7 @@ APELIDOS_REPASSE = {
     "uf": APELIDOS_MUNICIPIOS["uf"],
     "valor_atual": ["valor_repassado", "valor_repasse", "vl_repasse", "valor", "repasse", "valor_total",
                     "valor_homologado", "valor_atual", "total_repassado", "vl_total"],
+    "competencia": ["competencia", "referencia", "levantamento", "mes_referencia"],
     "qtd_atual": ["qtd_enfermeiros", "quantidade_enfermeiros", "qt_enfermeiros", "enfermeiros", "qtd_profissionais",
                   "quantidade_profissionais", "profissionais", "qtd", "quantidade"],
 }
@@ -158,8 +159,16 @@ def grupo_do_vinculo(vinculo: str) -> str:
 
 
 def natureza_do_codigo(natureza: str) -> str:
-    codigo = re.sub(r"\D", "", str(natureza))
+    """Aceita o texto do ElastiCNES (PÚBLICO, PRIVADO, SEM FINS LUCRATIVOS) ou o código da natureza (1xxx…)."""
+    texto = unicodedata.normalize("NFKD", str(natureza)).encode("ascii", "ignore").decode().upper().strip()
+    if texto in config.NATUREZA_TEXTO:
+        return config.NATUREZA_TEXTO[texto]
+    codigo = re.sub(r"\D", "", texto)
     return config.NATUREZA_PREFIXO.get(codigo[:1], "outros")
+
+
+def eh_sim(serie: pd.Series) -> pd.Series:
+    return serie.astype(str).str.strip().str.upper().isin(["SIM", "S", "TRUE", "1", "YES"])
 
 
 def faixa_ivs_numerico(ivs: pd.Series) -> pd.Series:
@@ -218,6 +227,7 @@ class Base:
     origens: dict[str, str]
     ficticio: dict[str, bool]
     avisos: list[str] = field(default_factory=list)
+    referencia: str = ""  # mês de referência do repasse atual (ex.: "Maio/2026")
 
     @property
     def tem_valor_atual(self) -> bool:
@@ -345,10 +355,8 @@ def preparar_profissionais(df: pd.DataFrame, municipios: pd.DataFrame, avisos: l
     df["profissionais"] = df["profissionais"].fillna(df["vinculos"])
     df["fte"] = df["fte"].fillna(df["vinculos"])
     df["natureza"] = df["natureza"].fillna("publica") if "natureza" in df else "publica"
-    if "atende_sus" in df:
-        df["atende_sus"] = df["atende_sus"].astype(str).str.upper().isin(["TRUE", "1", "SIM", "S", "YES"])
-    else:
-        df["atende_sus"] = True
+    df["atende_sus"] = eh_sim(df["atende_sus"]) if "atende_sus" in df else True
+    df["convenio_sus"] = eh_sim(df["convenio_sus"]) if "convenio_sus" in df else df["atende_sus"]
 
     for col, catalogo in (("categoria", config.CATEGORIAS), ("grupo_vinculo", config.GRUPOS_VINCULO)):
         desconhecidas = set(df[col]) - set(catalogo)
@@ -367,13 +375,20 @@ def montar_base(indicadores: pd.DataFrame, repasse: pd.DataFrame | None, profiss
                 origens: dict[str, str] | None = None, ficticio: dict[str, bool] | None = None) -> Base:
     avisos: list[str] = []
     mun = preparar_municipios(indicadores, avisos)
+    referencia = ""
     if repasse is not None:
+        rr = renomear_por_apelido(repasse, APELIDOS_REPASSE)
+        if "competencia" in rr:
+            refs = sorted(set(rr["competencia"].dropna().astype(str)))
+            referencia = " / ".join(refs)
+            if len(refs) > 1:
+                avisos.append(f"A base de repasses tem mais de uma competência ({referencia}); os valores foram somados.")
         mun = juntar_repasse(mun, repasse, avisos)
     else:
         mun["valor_atual"] = 0.0
         mun["qtd_atual"] = np.nan
     prof = preparar_profissionais(profissionais, mun, avisos) if profissionais is not None else None
-    return Base(mun, prof, origens or {}, ficticio or {}, avisos)
+    return Base(mun, prof, origens or {}, ficticio or {}, avisos, referencia)
 
 
 # ---------------------------------------------------------------------------

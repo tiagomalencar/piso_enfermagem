@@ -42,6 +42,7 @@ def profissionais():
         "grupo_vinculo": ["estatutario", "intermediado", "celetista", "prazo_determinado", "estatutario", "autonomo"],
         "natureza": ["publica"] * 6,
         "atende_sus": [True] * 6,
+        "convenio_sus": [True] * 6,
         "vinculos": [10, 10, 20, 10, 50, 40],
         "profissionais": [10, 10, 20, 10, 50, 40],
         "fte": [10, 10, 20, 10, 50, 40],
@@ -154,10 +155,18 @@ def test_escopo_sem_atual_volta_para_nacional():
 
 
 def test_filtro_elegibilidade():
+    """Regra: público OU atende SUS OU convênio SUS."""
     b = base_pequena()
-    b.profissionais.loc[0, "natureza"] = "empresarial"
-    r = metodologia.simular(b, globais(), cen())
-    assert r.municipios.set_index("cod_ibge").loc["110001", "n_base"] == 10
+    p = b.profissionais
+    p.loc[0, ["natureza", "atende_sus", "convenio_sus"]] = ["empresarial", False, False]  # sai
+    p.loc[1, ["natureza", "atende_sus", "convenio_sus"]] = ["empresarial", False, True]  # entra (convênio)
+    p.loc[2, ["natureza", "atende_sus", "convenio_sus"]] = ["sem_fins_lucrativos", True, False]  # entra (atende)
+    p.loc[3, ["natureza", "atende_sus", "convenio_sus"]] = ["publica", False, False]  # entra (público)
+    m = metodologia.simular(b, globais(), cen()).municipios.set_index("cod_ibge")
+    assert m.loc["110001", "n_base"] == 10 and m.loc["110002", "n_base"] == 20 and m.loc["290001", "n_base"] == 10
+    # desligando as condições, só o público fica
+    m = metodologia.simular(b, globais(outras_se_atende_sus=False, outras_se_convenio_sus=False), cen()).municipios
+    assert m["n_base"].sum() == 10 + 50 + 40
 
 
 def test_comparar_e_estatisticas():
@@ -190,6 +199,10 @@ def test_classificacoes():
     assert dados.categoria_do_cbo("223505 - ENFERMEIRO") == "enfermeiro"
     assert dados.categoria_do_cbo("223570 - PERFUSIONISTA") == "outros"
     assert dados.natureza_do_codigo("1244 - MUNICIPIO") == "publica"
+    assert dados.natureza_do_codigo("PÚBLICO") == "publica"
+    assert dados.natureza_do_codigo("SEM FINS LUCRATIVOS") == "sem_fins_lucrativos"
+    assert dados.natureza_do_codigo("PRIVADO") == "empresarial"
+    assert dados.grupo_do_vinculo("010301 VINCULO EMPREGATICIO CONTRATADO TEMPORÁRIO OU POR PRAZO/TEMPO DETERMINADO PUBLICO") == "prazo_determinado"
     assert list(dados.normalizar_cod_ibge(pd.Series(["5300108", "530010", 110001]))) == ["530010", "530010", "110001"]
 
 
@@ -215,6 +228,16 @@ def test_repositorio(tmp_path):
     assert repo.obter(sid)["parametros"]["B"]["fatores"]["ied"]["ativo"] is True
     repo.excluir(sid)
     assert repo.listar() == []
+
+
+def test_completar_globais_antigos():
+    g = config.completar_globais({"orcamento": 1.0, "naturezas": ["publica"], "somente_atende_sus": True})
+    assert "naturezas" not in g and g["naturezas_sempre"] == ["publica"] and g["outras_se_convenio_sus"]
+
+
+def test_referencia_do_repasse():
+    b = dados.carregar_padrao()
+    assert b.referencia == "Maio/2026" and round(b.municipios["valor_atual"].sum(), 2) == 815123217.54
 
 
 def test_completar_cenario_antigo():

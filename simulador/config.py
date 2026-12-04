@@ -113,6 +113,16 @@ NATUREZAS = {
     "outros": "Pessoa física / outros",
 }
 NATUREZA_PREFIXO = {"1": "publica", "3": "sem_fins_lucrativos", "2": "empresarial", "4": "outros"}
+# Texto usado pelo ElastiCNES na coluna natureza_juridica
+NATUREZA_TEXTO = {"PUBLICO": "publica", "SEM FINS LUCRATIVOS": "sem_fins_lucrativos", "PRIVADO": "empresarial"}
+
+# Os 26 CBOs de enfermagem usados no simulador (os demais são descartados ao preparar a base)
+CBOS_ENFERMAGEM = {
+    "223505", "223510", "223515", "223520", "223525", "223530", "223535", "223540", "223545", "223550",
+    "223555", "223560", "223565", "223580", "223585",
+    "322205", "322210", "322215", "322220", "322230", "322235", "322245", "322250",
+    "515110", "234415", "233125",
+}
 
 # ---------------------------------------------------------------------------
 # Fatores de bonificação (multiplicadores por município)
@@ -210,8 +220,10 @@ PARAMETROS_GLOBAIS_PADRAO = {
     "orcamento": 0.0,  # 0 = usar o total repassado na base de repasses atual
     "base_contagem": "vinculos",
     "escopo": "nacional",
-    "naturezas": ["publica", "sem_fins_lucrativos"],
-    "somente_atende_sus": True,
+    # Elegibilidade: natureza "sempre elegível" OU (demais naturezas com atende SUS / convênio SUS = SIM)
+    "naturezas_sempre": ["publica"],
+    "outras_se_atende_sus": True,
+    "outras_se_convenio_sus": True,
 }
 
 
@@ -255,3 +267,13 @@ def completar_cenario(c: dict, letra: str = "A") -> dict:
 
 def globais_padrao() -> dict:
     return copy.deepcopy(PARAMETROS_GLOBAIS_PADRAO)
+
+
+def completar_globais(g: dict) -> dict:
+    """Completa/atualiza parâmetros gerais salvos numa versão antiga."""
+    g = dict(g)
+    for k, v in PARAMETROS_GLOBAIS_PADRAO.items():
+        g.setdefault(k, copy.deepcopy(v))
+    g.pop("naturezas", None)
+    g.pop("somente_atende_sus", None)
+    return g

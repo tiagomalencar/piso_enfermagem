@@ -17,7 +17,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from simulador import config, dados, metodologia, ui
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # garante que a pasta simulador/ seja encontrada
+
+from simulador import config, dados, metodologia, ui  # noqa: E402
 from simulador.persistencia import Repositorio
 
 st.set_page_config(page_title="SimPiso · Piso da Enfermagem", page_icon="🩺", layout="wide")
@@ -153,7 +157,7 @@ if not base.municipios["qtd_atual"].fillna(0).gt(0).any():
     BASES_DISP = [b for b in BASES_DISP if b != "repasse"]
 
 if ss.get("assinatura_base") != base.assinatura:
-    g = ss.get("globais") or config.globais_padrao()
+    g = config.completar_globais(ss.get("globais") or config.globais_padrao())
     g["orcamento"] = round(total_mes, 2) if total_mes > 0 else (g["orcamento"] or 600_000_000.0)
     if g["base_contagem"] not in BASES_DISP:
         g["base_contagem"] = BASES_DISP[0]
@@ -206,7 +210,7 @@ st.markdown(
     <div class="sp-title">Distribuição de recursos aos municípios <span class="sp-badge">v2</span></div>
   </div>
   <div class="sp-src">{'<span class="sp-fict">DADOS FICTÍCIOS: ' + fict_txt + '</span><br>' if fict_txt else ''}
-  {ui.num(len(base.municipios))} municípios · repasse atual {ui.brl(total_mes)} ·
+  {ui.num(len(base.municipios))} municípios · repasse atual {ui.brl(total_mes)}{' (' + base.referencia + ')' if base.referencia else ''} ·
   {ui.num(base.profissionais['vinculos'].sum()) + ' vínculos' if base.tem_detalhe else 'sem detalhe de vínculo'}</div>
 </div>
 """,
@@ -312,14 +316,21 @@ with abas[0]:
             )
         detalhado = base.tem_detalhe and g["base_contagem"] != "repasse"
         with c3:
-            g["naturezas"] = st.multiselect(
-                "Estabelecimentos elegíveis (natureza jurídica)", list(config.NATUREZAS),
-                default=g["naturezas"], format_func=config.NATUREZAS.get, key=f"nat_{V}", disabled=not detalhado,
-                help="Art. 1120-B: entes públicos, entidades sem fins lucrativos (Cebas) e contratualizadas ≥60% SUS.",
-                placeholder="Todas",
-            )
-            g["somente_atende_sus"] = st.toggle("Somente profissionais que atendem SUS", value=g["somente_atende_sus"],
-                                                key=f"sus_{V}", disabled=not detalhado)
+            st.markdown("**Quem é elegível**", help="Regra padrão: estabelecimento público OU profissional que atende "
+                        "SUS OU estabelecimento com convênio SUS.")
+            g["naturezas_sempre"] = st.multiselect(
+                "Sempre elegíveis (natureza jurídica)", list(config.NATUREZAS), default=g["naturezas_sempre"],
+                format_func=config.NATUREZAS.get, key=f"nat_{V}", disabled=not detalhado, placeholder="Nenhuma")
+            st.caption("Demais naturezas entram quando:")
+            q1, q2 = st.columns(2)
+            g["outras_se_atende_sus"] = q1.checkbox("profissional atende SUS = SIM", value=g["outras_se_atende_sus"],
+                                                    key=f"elas_{V}", disabled=not detalhado)
+            g["outras_se_convenio_sus"] = q2.checkbox("convênio SUS = SIM", value=g["outras_se_convenio_sus"],
+                                                      key=f"elcs_{V}", disabled=not detalhado)
+            if detalhado:
+                elig = metodologia.filtrar_elegiveis(base.profissionais, g)["vinculos"].sum()
+                st.caption(f"Elegíveis: {ui.num(elig)} de {ui.num(base.profissionais['vinculos'].sum())} vínculos "
+                           f"({ui.pct(elig / base.profissionais['vinculos'].sum() * 100)})")
         opcoes_esc = list(config.ESCOPOS) if base.tem_valor_atual else ["nacional"]
         e1, e2 = st.columns([2.6, 1.4])
         with e1:
@@ -513,7 +524,7 @@ with abas[1]:
         mesmo = abs(ss.globais["orcamento"] - total_mes) < 0.01
         st.markdown(
             f"<div class='sp-explica'>Comparação com <b>a mesma quantidade de recurso</b>: {ui.brl(ss.globais['orcamento'], False)}"
-            + (" (= total repassado no mês)." if mesmo else
+            + ((f" (= total repassado em {base.referencia})." if base.referencia else " (= total repassado no mês).") if mesmo else
                f". O repasse atual ({ui.brl(total_mes)}) foi reescalado para esse valor, para isolar o efeito da regra.")
             + " Diferença = valor no cenário − valor atual.</div>", unsafe_allow_html=True)
 
@@ -853,7 +864,7 @@ with abas[5]:
             def _carregar(sim=sim, acao=acao):
                 p = copy.deepcopy(sim["parametros"])
                 if acao == "tudo":
-                    ss.globais.update(p["globais"])
+                    ss.globais = config.completar_globais({**ss.globais, **p["globais"]})
                     if ss.globais["base_contagem"] not in BASES_DISP:
                         ss.globais["base_contagem"] = BASES_DISP[0]
                     ss.A, ss.B = config.completar_cenario(p["A"], "A"), config.completar_cenario(p["B"], "B")
@@ -873,7 +884,7 @@ with abas[5]:
         arq = st.file_uploader("Arquivo .json exportado pelo SimPiso", type=["json"], key="imp_json")
         if arq is not None and st.button("Importar para A e B"):
             p = json.loads(arq.getvalue())
-            ss.globais.update(p.get("globais", {}))
+            ss.globais = config.completar_globais({**ss.globais, **p.get("globais", {})})
             ss.A = config.completar_cenario(p.get("A", ss.A), "A")
             ss.B = config.completar_cenario(p.get("B", ss.B), "B")
             _novo_estado()

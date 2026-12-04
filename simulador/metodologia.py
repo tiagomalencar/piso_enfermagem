@@ -40,9 +40,13 @@ class Resultado:
 # Etapas
 # ---------------------------------------------------------------------------
 def filtrar_elegiveis(prof: pd.DataFrame, globais: dict) -> pd.DataFrame:
-    f = prof["natureza"].isin(globais.get("naturezas") or list(config.NATUREZAS))
-    if globais.get("somente_atende_sus", True):
-        f &= prof["atende_sus"]
+    """Regra padrão: natureza pública OU profissional atende SUS = SIM OU convênio SUS = SIM."""
+    sempre = globais.get("naturezas_sempre", ["publica"])
+    f = prof["natureza"].isin(sempre)
+    if globais.get("outras_se_atende_sus", True):
+        f |= prof["atende_sus"]
+    if globais.get("outras_se_convenio_sus", True):
+        f |= prof["convenio_sus"]
     return prof[f]
 
 

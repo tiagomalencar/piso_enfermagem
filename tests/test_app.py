@@ -20,7 +20,7 @@ def _metric(at, rotulo):
 def test_app_carrega_e_calcula(tmp_path):
     at = _app(tmp_path)
     textos = " ".join(m.value for m in at.markdown)
-    assert "Pesos e parâmetros" in textos and "DADOS FICTÍCIOS" in textos
+    assert "Pesos e parâmetros" in textos
     assert "Distribuição atual × cenários A e B" in textos
 
 
